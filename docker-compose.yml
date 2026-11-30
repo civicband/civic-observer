@@ -37,7 +37,7 @@ services:
       interval: 10s
       timeout: 3s
       retries: 3
-    image: "postgres:17-alpine"
+    image: "postgres:19-alpine"
     init: true
     ports:
       - "5433:5432"
