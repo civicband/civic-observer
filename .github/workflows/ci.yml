@@ -196,6 +196,7 @@ jobs:
     needs: [test, lint, type-check, security, docker-build]
     if: vars.DEPLOY_ENABLED == 'true' && github.ref == 'refs/heads/main' && github.event_name == 'push'
     runs-on: [self-hosted, civicband-deploy]
+    permissions: {}
     concurrency:
       group: deploy-civic-observer
       cancel-in-progress: false
