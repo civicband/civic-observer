@@ -46,7 +46,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v10.4.0
+        uses: astral-sh/setup-uv@v10.3.3
         with:
           version: "latest"
 
@@ -101,7 +101,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v10.4.0
+        uses: astral-sh/setup-uv@v10.3.3
         with:
           version: "latest"
 
@@ -128,7 +128,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v10.4.0
+        uses: astral-sh/setup-uv@v10.3.3
         with:
           version: "latest"
 
@@ -151,7 +151,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v10.4.0
+        uses: astral-sh/setup-uv@v10.3.3
         with:
           version: "latest"
 
@@ -192,28 +192,34 @@ jobs:
           cache-to: type=gha,mode=max
 
   deploy:
-    name: Trigger Buildkite deploy
+    name: Deploy to cb-db-1
     needs: [test, lint, type-check, security, docker-build]
-    if: vars.BUILDKITE_ENABLED == 'true' && github.ref == 'refs/heads/main' && github.event_name == 'push'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
+    if: vars.DEPLOY_ENABLED == 'true' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: [self-hosted, civicband-deploy]
+    concurrency:
+      group: deploy-civic-observer
+      cancel-in-progress: false
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
-
-      - name: Trigger Buildkite app deploy
+      - name: Refresh public-works
         env:
-          BUILDKITE_TRIGGER_URL: ${{ secrets.BUILDKITE_TRIGGER_URL }}
+          PUBLIC_WORKS_REF: ${{ vars.PUBLIC_WORKS_REF || 'main' }}
         run: |
           set -euo pipefail
-          payload=$(jq -n \
-            --arg target 'civic-observer' \
-            --arg sha "$GITHUB_SHA" \
-            --arg repo "$GITHUB_REPOSITORY" \
-            '{target: $target, sha: $sha, repo: $repo}')
-          response=$(curl -fsS -X POST \
-            -H 'Content-Type: application/json' \
-            -d "$payload" \
-            "$BUILDKITE_TRIGGER_URL")
-          echo "Buildkite delivery: $response" >> "$GITHUB_STEP_SUMMARY"
+          if [ -d /opt/public-works/.git ]; then
+            git -C /opt/public-works fetch --prune origin
+            git -C /opt/public-works checkout --detach "origin/$PUBLIC_WORKS_REF"
+          else
+            echo "warning: /opt/public-works is a seeded copy with no git metadata"
+          fi
+
+      - name: Deploy civic-observer
+        working-directory: /opt/public-works
+        env:
+          PUBLIC_WORKS_HOSTS: /etc/public-works/hosts.yml
+        run: |
+          set -euo pipefail
+          set -a
+          . /etc/public-works/deploy.env
+          set +a
+          uv sync --frozen -q
+          uv run public-works deploy app civic-observer --sha "$GITHUB_SHA" --hosts all
