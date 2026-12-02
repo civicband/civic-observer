@@ -201,26 +201,17 @@ jobs:
       group: deploy-civic-observer
       cancel-in-progress: false
     steps:
-      - name: Refresh public-works
-        env:
-          PUBLIC_WORKS_REF: ${{ vars.PUBLIC_WORKS_REF || 'main' }}
-        run: |
-          set -euo pipefail
-          if [ -d /opt/public-works/.git ]; then
-            git -C /opt/public-works fetch --prune origin
-            git -C /opt/public-works checkout --detach "origin/$PUBLIC_WORKS_REF"
-          else
-            echo "warning: /opt/public-works is a seeded copy with no git metadata"
-          fi
-
       - name: Deploy civic-observer
         working-directory: /opt/public-works
         env:
           PUBLIC_WORKS_HOSTS: /etc/public-works/hosts.yml
         run: |
           set -euo pipefail
+          # public-works CI updates this checkout; hold the shared lock so it
+          # cannot switch commits while the deploy is running.
+          exec 9>/var/lib/gha-runner/public-works.lock
+          flock 9
           set -a
           . /etc/public-works/deploy.env
           set +a
-          uv sync --frozen -q
           uv run public-works deploy app civic-observer --sha "$GITHUB_SHA" --hosts all
