@@ -173,7 +173,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      checks: write
 
     steps:
       - name: Checkout code
@@ -191,18 +190,3 @@ jobs:
           tags: civic-observer:test
           cache-from: type=gha
           cache-to: type=gha,mode=max
-
-      - name: Publish deploy check
-        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
-        uses: actions/github-script@v8
-        with:
-          script: |
-            await github.rest.checks.create({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              name: 'docker-build',
-              head_sha: context.sha,
-              status: 'completed',
-              conclusion: 'success',
-              output: { title: 'Image built', summary: 'Docker build passed for this commit.' },
-            })
