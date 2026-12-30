@@ -248,6 +248,73 @@ class BackfillProgress(models.Model):
         return f"{self.municipality.subdomain} - {self.document_type} ({self.status})"
 
 
+class IndexingRun(models.Model):
+    """Durable record of one webhook-driven indexing request and its outcome."""
+
+    STATUS_CHOICES = [
+        ("queued", "Queued"),
+        ("running", "Running"),
+        ("completed", "Completed"),
+        ("completed_with_errors", "Completed with errors"),
+        ("failed", "Failed"),
+        ("skipped", "Skipped"),
+    ]
+
+    MODE_CHOICES = [
+        ("auto", "Automatic"),
+        ("full", "Full"),
+        ("incremental", "Incremental"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    municipality = models.ForeignKey(
+        "municipalities.Muni",
+        on_delete=models.CASCADE,
+        related_name="indexing_runs",
+    )
+    received_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    source_pages = models.IntegerField(null=True, blank=True)
+    source_hash = models.CharField(max_length=64, blank=True, default="")
+    source_last_updated = models.DateTimeField(null=True, blank=True)
+    pages_before = models.IntegerField(null=True, blank=True)
+    hash_before = models.CharField(max_length=64, blank=True, default="")
+
+    requested_mode = models.CharField(
+        max_length=20, choices=MODE_CHOICES, default="auto"
+    )
+    action = models.CharField(max_length=40, blank=True, default="")
+    reason = models.CharField(max_length=255, blank=True, default="")
+    status = models.CharField(
+        max_length=24, choices=STATUS_CHOICES, default="queued", db_index=True
+    )
+    rq_job_id = models.CharField(max_length=255, blank=True, default="")
+    started_at = models.DateTimeField(null=True, blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+    documents = models.JSONField(default=dict, blank=True)
+    stats = models.JSONField(default=dict, blank=True)
+    error_message = models.TextField(blank=True, default="")
+
+    class Meta:
+        ordering = ["-received_at"]
+        indexes = [
+            models.Index(
+                fields=["municipality", "-received_at"],
+                name="indexingrun_muni_received_idx",
+            ),
+            models.Index(
+                fields=["status", "received_at"],
+                name="idxrun_status_recv_idx",
+            ),
+        ]
+        verbose_name = "Indexing Run"
+        verbose_name_plural = "Indexing Runs"
+
+    def __str__(self) -> str:
+        return f"{self.municipality.subdomain} - {self.status} ({self.received_at})"
+
+
 class BackfillJob(TimeStampedModel):
     """
     Tracks progress and state for municipality meeting data backfill operations.

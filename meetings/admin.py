@@ -1,7 +1,13 @@
 from django.contrib import admin
 from django.utils.html import format_html
 
-from .models import BackfillJob, BackfillProgress, MeetingDocument, MeetingPage
+from .models import (
+    BackfillJob,
+    BackfillProgress,
+    IndexingRun,
+    MeetingDocument,
+    MeetingPage,
+)
 from .utils import truncate_text
 
 
@@ -131,6 +137,88 @@ class MeetingPageAdmin(admin.ModelAdmin):
         if obj.text:
             return truncate_text(obj.text, max_length=100)
         return "(empty)"
+
+
+@admin.register(IndexingRun)
+class IndexingRunAdmin(admin.ModelAdmin):
+    """Read-only visibility into webhook-driven indexing runs."""
+
+    list_display = [
+        "municipality",
+        "status",
+        "requested_mode",
+        "action",
+        "reason",
+        "source_pages",
+        "received_at",
+        "finished_at",
+    ]
+    list_filter = ["status", "requested_mode", "action", "received_at"]
+    search_fields = ["municipality__subdomain", "municipality__name", "reason"]
+    readonly_fields = [
+        "id",
+        "municipality",
+        "received_at",
+        "updated_at",
+        "source_pages",
+        "source_hash",
+        "source_last_updated",
+        "pages_before",
+        "hash_before",
+        "requested_mode",
+        "action",
+        "reason",
+        "status",
+        "rq_job_id",
+        "started_at",
+        "finished_at",
+        "documents",
+        "stats",
+        "error_message",
+    ]
+    fieldsets = [
+        (
+            "Run",
+            {
+                "fields": [
+                    "id",
+                    "municipality",
+                    "status",
+                    "action",
+                    "reason",
+                    "requested_mode",
+                    "received_at",
+                    "started_at",
+                    "finished_at",
+                ]
+            },
+        ),
+        (
+            "Source",
+            {
+                "fields": [
+                    "source_pages",
+                    "source_hash",
+                    "source_last_updated",
+                    "pages_before",
+                    "hash_before",
+                    "rq_job_id",
+                ]
+            },
+        ),
+        ("Results", {"fields": ["documents", "stats", "error_message"]}),
+    ]
+    date_hierarchy = "received_at"
+    ordering = ["-received_at"]
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
 
 @admin.register(BackfillJob)

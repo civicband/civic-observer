@@ -66,7 +66,9 @@ def _enqueue_backfill(queue, progress, task, *args):
         raise
 
 
-def backfill_municipality_meetings_task(muni_id: UUID | str) -> dict[str, str]:
+def backfill_municipality_meetings_task(
+    muni_id: UUID | str, run_id: UUID | str | None = None
+) -> dict[str, str]:
     """
     Main orchestrator task that routes to full or incremental backfill.
 
@@ -91,14 +93,38 @@ def backfill_municipality_meetings_task(muni_id: UUID | str) -> dict[str, str]:
     from django.db import transaction
     from django.utils import timezone
 
-    from meetings.models import BackfillJob, BackfillProgress, MeetingDocument
+    from meetings.indexing import (
+        initialize_run_documents,
+        mark_run_failed,
+        update_run_document,
+    )
+    from meetings.models import (
+        BackfillJob,
+        BackfillProgress,
+        IndexingRun,
+        MeetingDocument,
+    )
 
-    logger.info(f"Starting backfill orchestrator for municipality ID: {muni_id}")
+    logger.info(
+        "Starting backfill orchestrator for municipality ID: %s run_id=%s",
+        muni_id,
+        run_id,
+    )
 
     try:
         muni = Muni.objects.get(pk=muni_id)
         queue = django_rq.get_queue("default")
         result = {}
+
+        requested_mode = "auto"
+        if run_id:
+            requested_mode = (
+                IndexingRun.objects.filter(pk=run_id)
+                .values_list("requested_mode", flat=True)
+                .first()
+                or "auto"
+            )
+        initialize_run_documents(run_id)
 
         # Process both agendas and minutes
         for document_type in ["agenda", "minutes"]:
@@ -132,6 +158,7 @@ def backfill_municipality_meetings_task(muni_id: UUID | str) -> dict[str, str]:
                             f"{document_type} (started: {timezone.now() - progress.updated_at} ago)"
                         )
                         result[document_type] = "already_running:BackfillProgress"
+                        update_run_document(run_id, document_type, "skipped")
                         continue
 
                 # Also check for active BackfillJob (from management command)
@@ -149,6 +176,7 @@ def backfill_municipality_meetings_task(muni_id: UUID | str) -> dict[str, str]:
                     result[document_type] = (
                         f"already_running:BackfillJob:{active_job.id}"
                     )
+                    update_run_document(run_id, document_type, "skipped")
                     continue
 
                 # Determine if full backfill is needed
@@ -156,7 +184,9 @@ def backfill_municipality_meetings_task(muni_id: UUID | str) -> dict[str, str]:
                     municipality=muni,
                     document_type=document_type,
                 ).exists()
-                needs_full = is_new or progress.force_full_backfill
+                needs_full = (
+                    is_new or progress.force_full_backfill or requested_mode == "full"
+                )
 
                 # Transition to in_progress *inside* the lock. Doing it after
                 # the transaction released the row lock let two concurrent
@@ -178,8 +208,14 @@ def backfill_municipality_meetings_task(muni_id: UUID | str) -> dict[str, str]:
                     muni_id,
                     document_type,
                     progress.id,
+                    run_id,
                 )
-                reason = "new municipality" if is_new else "force_full_backfill flag"
+                if is_new:
+                    reason = "new municipality"
+                elif requested_mode == "full":
+                    reason = "content hash changed"
+                else:
+                    reason = "force_full_backfill flag"
                 logger.info(
                     f"Enqueued full backfill for {muni.subdomain} {document_type} "
                     f"({reason}, job ID: {job.id})"
@@ -193,6 +229,7 @@ def backfill_municipality_meetings_task(muni_id: UUID | str) -> dict[str, str]:
                     muni_id,
                     document_type,
                     progress.id,
+                    run_id,
                 )
                 logger.info(
                     f"Enqueued incremental backfill for {muni.subdomain} {document_type} "
@@ -209,6 +246,7 @@ def backfill_municipality_meetings_task(muni_id: UUID | str) -> dict[str, str]:
         logger.error(f"Municipality with ID {muni_id} does not exist")
         raise
     except Exception as e:
+        mark_run_failed(run_id, str(e))
         logger.error(
             f"Backfill orchestrator failed for municipality ID {muni_id}: {e}",
             exc_info=True,
@@ -217,7 +255,10 @@ def backfill_municipality_meetings_task(muni_id: UUID | str) -> dict[str, str]:
 
 
 def backfill_incremental_task(
-    muni_id: UUID | str, document_type: str, progress_id: int
+    muni_id: UUID | str,
+    document_type: str,
+    progress_id: int,
+    run_id: UUID | str | None = None,
 ) -> dict[str, int]:
     """
     Background task for incremental backfill (±6 months).
@@ -240,6 +281,7 @@ def backfill_incremental_task(
 
     from django.conf import settings
 
+    from meetings.indexing import update_run_document
     from meetings.models import BackfillProgress
     from meetings.services import _backfill_document_type
 
@@ -280,11 +322,13 @@ def backfill_incremental_task(
         # Invalidate search cache for this municipality
         from searches.cache import invalidate_search_cache_for_municipality
 
-        invalidate_search_cache_for_municipality(int(muni.id))
+        invalidate_search_cache_for_municipality(muni.id)
 
-        _enqueue_saved_search_checks(int(muni.id))
+        _enqueue_saved_search_checks(muni.id)
 
         _mark_municipality_indexed(muni)
+        status = "completed_with_errors" if stats.get("errors") else "completed"
+        update_run_document(run_id, document_type, status, stats=stats)
 
         logger.info(
             f"Incremental backfill completed for {muni.subdomain} {document_type}: {stats}"
@@ -294,6 +338,9 @@ def backfill_incremental_task(
 
     except Muni.DoesNotExist:
         logger.error(f"Municipality with ID {muni_id} does not exist")
+        update_run_document(
+            run_id, document_type, "failed", error="Municipality missing"
+        )
         raise
     except Exception as e:
         # Save failure state
@@ -305,6 +352,7 @@ def backfill_incremental_task(
         except Exception as save_error:
             logger.error(f"Failed to update progress status: {save_error}")
 
+        update_run_document(run_id, document_type, "failed", error=str(e))
         logger.error(
             f"Incremental backfill failed for municipality ID {muni_id}: {e}",
             exc_info=True,
@@ -313,7 +361,10 @@ def backfill_incremental_task(
 
 
 def backfill_batch_task(
-    muni_id: UUID | str, document_type: str, progress_id: int
+    muni_id: UUID | str,
+    document_type: str,
+    progress_id: int,
+    run_id: UUID | str | None = None,
 ) -> dict[str, int]:
     """
     Background task for batched full backfill.
@@ -334,6 +385,7 @@ def backfill_batch_task(
     """
     from django.conf import settings
 
+    from meetings.indexing import update_run_document
     from meetings.models import BackfillProgress
     from meetings.services import _backfill_document_type
 
@@ -385,6 +437,7 @@ def backfill_batch_task(
                 muni_id,
                 document_type,
                 progress_id,
+                run_id,
             )
             logger.info(
                 f"Enqueued next batch for {muni.subdomain} {document_type} "
@@ -400,11 +453,13 @@ def backfill_batch_task(
             # Invalidate search cache for this municipality
             from searches.cache import invalidate_search_cache_for_municipality
 
-            invalidate_search_cache_for_municipality(int(muni.id))
+            invalidate_search_cache_for_municipality(muni.id)
 
-            _enqueue_saved_search_checks(int(muni.id))
+            _enqueue_saved_search_checks(muni.id)
 
             _mark_municipality_indexed(muni)
+            status = "completed_with_errors" if stats.get("errors") else "completed"
+            update_run_document(run_id, document_type, status, stats=stats)
 
             logger.info(
                 f"Batch backfill completed for {muni.subdomain} {document_type}"
@@ -414,6 +469,9 @@ def backfill_batch_task(
 
     except Muni.DoesNotExist:
         logger.error(f"Municipality with ID {muni_id} does not exist")
+        update_run_document(
+            run_id, document_type, "failed", error="Municipality missing"
+        )
         raise
     except Exception as e:
         # Save failure state
@@ -425,6 +483,7 @@ def backfill_batch_task(
         except Exception as save_error:
             logger.error(f"Failed to update progress status: {save_error}")
 
+        update_run_document(run_id, document_type, "failed", error=str(e))
         logger.error(
             f"Batch backfill failed for municipality ID {muni_id}: {e}",
             exc_info=True,

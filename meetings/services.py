@@ -212,6 +212,8 @@ PAGE_UPSERT_UPDATE_FIELDS = [
     "page_number",
     "text",
     "page_image",
+    "legacy_id",
+    "content_hash",
     "municipality",
     "municipality_subdomain",
     "municipality_name",
@@ -299,6 +301,8 @@ def build_pages(
             page_number=page_data.get("page", 0),
             text=page_data.get("text", ""),
             page_image=page_data.get("page_image", ""),
+            legacy_id=page_data.get("legacy_id") or None,
+            content_hash=page_data.get("content_hash") or None,
         )
         page.denormalize(document)
         by_id[page_id] = page
@@ -306,21 +310,87 @@ def build_pages(
     return list(by_id.values())
 
 
-def bulk_upsert_pages(pages: list[MeetingPage], stats: dict[str, int]) -> None:
-    """
-    Upsert pages in one statement and update created/updated counts in ``stats``.
+def _page_values(page: MeetingPage) -> dict[str, Any]:
+    return {
+        "document_id": page.document_id,
+        "page_number": page.page_number,
+        "text": page.text or "",
+        "page_image": page.page_image or "",
+        "legacy_id": page.legacy_id or "",
+        "content_hash": page.content_hash or "",
+        "municipality_id": page.municipality_id,
+        "municipality_subdomain": page.municipality_subdomain or "",
+        "municipality_name": page.municipality_name or "",
+        "state": page.state or "",
+        "meeting_name": page.meeting_name or "",
+        "meeting_date": page.meeting_date,
+        "document_type": page.document_type or "",
+    }
 
-    ``pages`` must be non-empty and already denormalized (see ``build_pages``).
+
+def bulk_upsert_pages(pages: list[MeetingPage], stats: dict[str, int]) -> None:
+    """Upsert only new or changed pages and update created/updated counts.
+
+    Full reconciles refetch every page, so writing unchanged rows would advance
+    ``modified`` and re-trigger saved-search alerts for the entire municipality.
     """
+    if not pages:
+        return
+
     page_ids = [page.id for page in pages]
-    existing_ids = set(
-        MeetingPage.objects.filter(id__in=page_ids).values_list("id", flat=True)
-    )
-    stats["pages_created"] += sum(1 for page in pages if page.id not in existing_ids)
-    stats["pages_updated"] += sum(1 for page in pages if page.id in existing_ids)
+    existing: dict[str, dict[str, Any]] = {
+        row["id"]: dict(row)
+        for row in MeetingPage.objects.filter(id__in=page_ids).values(
+            "id",
+            "document_id",
+            "page_number",
+            "text",
+            "page_image",
+            "legacy_id",
+            "content_hash",
+            "municipality_id",
+            "municipality_subdomain",
+            "municipality_name",
+            "state",
+            "meeting_name",
+            "meeting_date",
+            "document_type",
+        )
+    }
+    for row in existing.values():
+        for field in (
+            "text",
+            "page_image",
+            "legacy_id",
+            "content_hash",
+            "municipality_subdomain",
+            "municipality_name",
+            "state",
+            "meeting_name",
+            "document_type",
+        ):
+            row[field] = row[field] or ""
+
+    to_write: list[MeetingPage] = []
+    created = 0
+    updated = 0
+    for page in pages:
+        current = existing.get(page.id)
+        incoming = _page_values(page)
+        if current is None:
+            created += 1
+            to_write.append(page)
+        elif any(current[field] != value for field, value in incoming.items()):
+            updated += 1
+            to_write.append(page)
+
+    stats["pages_created"] += created
+    stats["pages_updated"] += updated
+    if not to_write:
+        return
 
     MeetingPage.objects.bulk_create(
-        pages,
+        to_write,
         update_conflicts=True,
         unique_fields=["id"],
         update_fields=PAGE_UPSERT_UPDATE_FIELDS,

@@ -230,7 +230,9 @@ def _delete_cache_keys(pattern: str, batch_size: int = 500) -> int:
     return deleted
 
 
-def invalidate_search_cache_for_municipality(municipality_id: int) -> None:
+def invalidate_search_cache_for_municipality(
+    municipality_id: uuid.UUID | int | str,
+) -> None:
     """
     Invalidate all search cache entries for a specific municipality.
 
