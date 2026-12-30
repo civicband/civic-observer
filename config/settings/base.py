@@ -258,6 +258,14 @@ WATCH_LLM_API_KEY = env.str("WATCH_LLM_API_KEY", "")
 WATCH_LLM_MODEL = env.str("WATCH_LLM_MODEL", "")
 WATCH_LLM_TIMEOUT = env.int("WATCH_LLM_TIMEOUT", 20)
 
+# Deploy webhook → backfill indexing health
+# Comma-separated recipients for indexing pipeline alerts. Empty disables email.
+INDEXING_ALERT_EMAIL: list[str] = env.list("INDEXING_ALERT_EMAIL", [])
+# A webhook run stuck queued longer than this triggers the health alert.
+INDEXING_QUEUED_STALE_MINUTES = env.int("INDEXING_QUEUED_STALE_MINUTES", 30)
+# A running run with no update for this long triggers the health alert.
+INDEXING_RUNNING_STALE_HOURS = env.int("INDEXING_RUNNING_STALE_HOURS", 2)
+
 # Umami Analytics
 UMAMI_ENABLED: bool = False
 UMAMI_WEBSITE_ID: str = "522b42fb-2e46-4ba3-9803-4e17c7824958"

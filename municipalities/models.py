@@ -23,6 +23,18 @@ class Muni(TimeStampedModel):
         blank=True,
         help_text="Timestamp of when meeting documents were last indexed for this municipality",
     )
+    source_hash = models.CharField(
+        max_length=64,
+        blank=True,
+        default="",
+        help_text="Content hash most recently reported by the civic.band deploy webhook",
+    )
+    indexed_hash = models.CharField(
+        max_length=64,
+        blank=True,
+        default="",
+        help_text="Content hash most recently completed by a matching backfill run",
+    )
     latitude = models.FloatField(null=True, blank=True)
     longitude = models.FloatField(null=True, blank=True)
     popup_data = models.JSONField(null=True, blank=True)

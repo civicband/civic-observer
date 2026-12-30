@@ -174,12 +174,29 @@ class MuniWebhookUpdateView(View):
         except json.JSONDecodeError:
             return JsonResponse({"error": "Invalid JSON"}, status=400)
 
+        if not isinstance(data, dict):
+            return JsonResponse({"error": "Invalid JSON object"}, status=400)
+
         # Ensure subdomain in data matches URL parameter
         data["subdomain"] = subdomain
 
-        # Extract valid model fields
-        valid_fields = {f.name for f in Muni._meta.fields if f.name != "id"}
-        muni_data = {k: v for k, v in data.items() if k in valid_fields}
+        # Extract only fields the deploy pipeline is allowed to write. In
+        # particular, never let the sender set indexed_hash or last_indexed.
+        webhook_fields = {
+            "name",
+            "state",
+            "country",
+            "kind",
+            "pages",
+            "last_updated",
+            "latitude",
+            "longitude",
+            "popup_data",
+        }
+        muni_data = {k: v for k, v in data.items() if k in webhook_fields}
+        content_hash = data.get("content_hash")
+        if content_hash:
+            muni_data["source_hash"] = str(content_hash)[:64]
 
         if not muni_data.get("name"):
             return JsonResponse({"error": "name field is required"}, status=400)
@@ -200,55 +217,166 @@ class MuniWebhookUpdateView(View):
         else:
             muni_data.pop("country", None)
 
-        # Get old page count before update to detect changes
+        # Get previous state before updating so we can detect content updates.
         try:
             old_muni = Muni.objects.get(subdomain=subdomain)
             old_pages = old_muni.pages
+            old_hash = old_muni.source_hash
         except Muni.DoesNotExist:
             old_pages = None
+            old_hash = ""
 
         muni, created = Muni.objects.update_or_create(
             subdomain=subdomain, defaults=muni_data
         )
 
-        # Only backfill if this is a new municipality OR if the page count changed
         new_pages = muni.pages
-        should_backfill = created or (old_pages is not None and old_pages != new_pages)
+        new_hash = muni.source_hash
+        pages_changed = old_pages is not None and old_pages != new_pages
+
+        # Compare against what was actually indexed, not just the previous
+        # webhook payload. Otherwise a retry after a failed enqueue sees the
+        # new hash already stored and skips the update forever.
+        hash_needs_index = bool(new_hash) and new_hash != muni.indexed_hash
+
+        if created:
+            should_backfill = True
+            requested_mode = "auto"
+            reason = "new municipality"
+        elif new_hash:
+            if hash_needs_index:
+                should_backfill = True
+                if pages_changed:
+                    requested_mode = "auto"
+                    reason = f"content and pages changed ({old_pages} → {new_pages})"
+                else:
+                    requested_mode = "full"
+                    reason = "content hash changed with unchanged page count"
+            elif pages_changed:
+                should_backfill = True
+                requested_mode = "auto"
+                reason = f"pages changed ({old_pages} → {new_pages})"
+            else:
+                should_backfill = False
+                requested_mode = "auto"
+                reason = "unchanged"
+        else:
+            # Legacy senders do not provide content_hash. Preserve page-count
+            # behavior, and retry when the most recent run for this muni failed
+            # (e.g. the queue was unavailable on the first delivery).
+            if pages_changed:
+                should_backfill = True
+                reason = f"pages changed ({old_pages} → {new_pages})"
+            else:
+                latest_run = (
+                    muni.indexing_runs.order_by("-received_at").first()
+                    if not created
+                    else None
+                )
+                should_backfill = bool(
+                    latest_run
+                    and latest_run.status == "failed"
+                    and latest_run.source_pages == new_pages
+                )
+                reason = (
+                    "retrying failed indexing run" if should_backfill else "unchanged"
+                )
+            requested_mode = "auto"
+
+        from django.utils import timezone
+
+        from meetings.models import IndexingRun
 
         if should_backfill:
+            run = IndexingRun.objects.create(
+                municipality=muni,
+                source_pages=new_pages,
+                source_hash=new_hash,
+                source_last_updated=muni.last_updated,
+                pages_before=old_pages,
+                hash_before=old_hash,
+                requested_mode=requested_mode,
+                action="queued",
+                reason=reason,
+            )
             # Refresh per-search tracking before the backfill inserts new pages.
             # This must run before the backfill is enqueued: update_search advances
             # last_checked_for_new_pages, and the completion-time check depends on
-            # that cutoff predating the pages the backfill will create. Skipping it
-            # for page-unchanged webhooks (the common case) avoids a synchronous
-            # search storm on every call.
-            muni.update_searches()
-
-            # Backfill meeting data from civic.band asynchronously
+            # that cutoff predating the pages the backfill will create.
             try:
+                muni.update_searches()
+
                 import django_rq
 
                 from meetings.tasks import backfill_municipality_meetings_task
 
                 queue = django_rq.get_queue("default")
-                job = queue.enqueue(backfill_municipality_meetings_task, muni.id)
-                reason = (
-                    "new municipality"
-                    if created
-                    else f"pages changed ({old_pages} → {new_pages})"
+                job = queue.enqueue(
+                    backfill_municipality_meetings_task, muni.id, run.id
                 )
+                job_id = str(getattr(job, "id", "") or "")
+                run.rq_job_id = job_id
+                run.action = (
+                    "queued_full" if requested_mode == "full" else "queued_auto"
+                )
+                run.save(update_fields=["rq_job_id", "action", "updated_at"])
                 logger.info(
-                    f"Enqueued backfill task for {subdomain} ({reason}, job ID: {job.id})"
+                    "indexing webhook queued subdomain=%s run_id=%s job_id=%s "
+                    "mode=%s reason=%s",
+                    subdomain,
+                    run.id,
+                    job_id,
+                    requested_mode,
+                    reason,
                 )
             except Exception as e:
-                # Log the error but don't fail the webhook
+                run.status = "failed"
+                run.action = "enqueue_failed"
+                run.error_message = str(e)
+                run.finished_at = timezone.now()
+                run.save(
+                    update_fields=[
+                        "status",
+                        "action",
+                        "error_message",
+                        "finished_at",
+                        "updated_at",
+                    ]
+                )
                 logger.error(
-                    f"Failed to enqueue backfill task for {subdomain}: {e}",
+                    "indexing webhook enqueue failed subdomain=%s run_id=%s error=%s",
+                    subdomain,
+                    run.id,
+                    e,
                     exc_info=True,
                 )
+                return JsonResponse(
+                    {
+                        "error": "Failed to enqueue indexing",
+                        "indexing_run_id": str(run.id),
+                    },
+                    status=503,
+                )
         else:
+            run = IndexingRun.objects.create(
+                municipality=muni,
+                source_pages=new_pages,
+                source_hash=new_hash,
+                source_last_updated=muni.last_updated,
+                pages_before=old_pages,
+                hash_before=old_hash,
+                requested_mode=requested_mode,
+                action="skipped",
+                reason="unchanged",
+                status="skipped",
+                finished_at=timezone.now(),
+            )
             logger.info(
-                f"Skipping backfill for {subdomain}: page count unchanged ({new_pages})"
+                "indexing webhook skipped subdomain=%s run_id=%s pages=%s hash=%s",
+                subdomain,
+                run.id,
+                new_pages,
+                new_hash,
             )
 
         # Prepare response data
@@ -267,6 +395,8 @@ class MuniWebhookUpdateView(View):
             "created": muni.created,
             "modified": muni.modified,
             "action": "created" if created else "updated",
+            "indexing_run_id": str(run.id),
+            "indexing_status": run.status,
         }
 
         status_code = 201 if created else 200

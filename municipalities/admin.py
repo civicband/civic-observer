@@ -72,7 +72,14 @@ class MuniAdmin(admin.ModelAdmin):
         MuniWatchLinkFilter,
     ]
     search_fields = ["name", "subdomain", "state"]
-    readonly_fields = ["id", "created", "modified", "last_indexed"]
+    readonly_fields = [
+        "id",
+        "created",
+        "modified",
+        "last_indexed",
+        "source_hash",
+        "indexed_hash",
+    ]
     ordering = ["name"]
     actions = ["backfill_meetings"]
 
@@ -108,7 +115,18 @@ class MuniAdmin(admin.ModelAdmin):
             "Basic Information",
             {"fields": ["subdomain", "name", "state", "country", "kind"]},
         ),
-        ("Data", {"fields": ["pages", "last_updated", "last_indexed"]}),
+        (
+            "Data",
+            {
+                "fields": [
+                    "pages",
+                    "last_updated",
+                    "last_indexed",
+                    "source_hash",
+                    "indexed_hash",
+                ]
+            },
+        ),
         ("Location", {"fields": ["latitude", "longitude"], "classes": ["collapse"]}),
         ("Additional Data", {"fields": ["popup_data"], "classes": ["collapse"]}),
         (

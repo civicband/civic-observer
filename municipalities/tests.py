@@ -245,6 +245,14 @@ class TestMuniCRUDViews:
 
 @pytest.mark.django_db
 class TestMuniWebhookUpdateView:
+    @pytest.fixture(autouse=True)
+    def _default_queue(self, monkeypatch):
+        """Avoid executing real RQ tasks in synchronous webhook tests."""
+        queue = Mock()
+        queue.enqueue.return_value = Mock(id="test-job")
+        monkeypatch.setattr("django_rq.get_queue", lambda *args, **kwargs: queue)
+        return queue
+
     @pytest.fixture
     def webhook_data(self):
         return {
